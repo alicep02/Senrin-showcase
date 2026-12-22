@@ -31,17 +31,17 @@ const thrice = habit("thrice", { frequency: "weekly", times_per_week: 3 });
 
 describe("planned check-ins", () => {
   it("plans every day for daily, chosen days for custom, the target for weekly", () => {
-    expect(plannedInWeek(daily, MON)).toBe(7);
-    expect(plannedInWeek(mwf, MON)).toBe(3);
-    expect(plannedInWeek(thrice, MON)).toBe(3);
+    expect(plannedInWeek(daily, new Set(), MON)).toBe(7);
+    expect(plannedInWeek(mwf, new Set(), MON)).toBe(3);
+    expect(plannedInWeek(thrice, new Set(), MON)).toBe(3);
   });
 
   it("only counts days inside the habit's quarter", () => {
     // The week of Dec 28, 2026 has 3 days (Jan 1 to 3) inside Quarter 1.
-    expect(plannedInWeek(daily, "2026-12-28", Q1)).toBe(3);
-    expect(plannedInWeek(mwf, "2026-12-28", Q1)).toBe(1); // Friday Jan 1
-    expect(plannedInWeek(thrice, "2026-12-28", Q1)).toBe(3);
-    expect(plannedInWeek(thrice, "2027-03-29", Q1)).toBe(3); // Mar 29 to 31
+    expect(plannedInWeek(daily, new Set(), "2026-12-28", Q1)).toBe(3);
+    expect(plannedInWeek(mwf, new Set(), "2026-12-28", Q1)).toBe(1); // Friday Jan 1
+    expect(plannedInWeek(thrice, new Set(), "2026-12-28", Q1)).toBe(3);
+    expect(plannedInWeek(thrice, new Set(), "2027-03-29", Q1)).toBe(3); // Mar 29 to 31
   });
 
   it("knows which days a habit is scheduled", () => {
@@ -80,6 +80,41 @@ describe("weekly score", () => {
 
   it("gives no percent when nothing is planned", () => {
     expect(weekScore([], [], MON).percent).toBeNull();
+  });
+});
+
+describe("habits added partway through", () => {
+  // Noon UTC is Feb 10 in every time zone up to UTC+11.
+  const added = habit("added", { frequency: "daily", created_at: "2027-02-10T12:00:00.000Z" }); // a Wednesday
+  const mondays = ["2027-01-04", "2027-02-08", "2027-02-15"];
+
+  it("leaves the scores of earlier weeks alone", () => {
+    const week = ["2027-01-04", "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08", "2027-01-09", "2027-01-10"];
+    expect(weekScore([daily, added], ci("daily", ...week), MON, () => Q1)).toEqual({ done: 7, planned: 7, percent: 100 });
+  });
+
+  it("plans only the days left in the week it was added", () => {
+    expect(mondays.map((m) => plannedInWeek(added, new Set(), m, Q1))).toEqual([0, 5, 7]);
+    expect(mondays.map((m) => plannedInWeek(added, new Set(), m))).toEqual([0, 5, 7]);
+    const weekly = { ...added, frequency: "weekly" as const, times_per_week: 6 };
+    expect(mondays.map((m) => plannedInWeek(weekly, new Set(), m, Q1))).toEqual([0, 5, 6]);
+  });
+
+  it("still starts with the quarter when it was added before it", () => {
+    expect(plannedInWeek({ ...added, created_at: "2026-12-22T12:00:00.000Z" }, new Set(), "2026-12-28", Q1)).toBe(3);
+  });
+
+  it("counts a check-in from before the added day, as after travelling east", () => {
+    const checkIns = ci("added", "2027-02-09", "2027-02-10");
+    expect(weekScore([added], checkIns, "2027-02-08", () => Q1)).toMatchObject({ done: 2, planned: 6 });
+    expect(streak(added, checkIns, "2027-02-10", Q1).count).toBe(2);
+    expect(bestStreak(added, checkIns, "2027-02-10", Q1).count).toBe(2);
+  });
+
+  it("keeps its streak from the day it was added", () => {
+    const checkIns = ci("added", "2027-02-10", "2027-02-11", "2027-02-12");
+    expect(streak(added, checkIns, "2027-02-13", Q1).count).toBe(3);
+    expect(bestStreak(added, checkIns, "2027-02-13", Q1).count).toBe(3);
   });
 });
 

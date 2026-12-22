@@ -84,7 +84,7 @@ Browser (Next.js, React)
 
 | Sample | What it shows |
 | --- | --- |
-| [AI usage limit](samples/ai-limit) | Capping AI calls per person so that parallel requests can't get past the limit, and falling back when AI isn't available |
+| [AI usage limit](samples/ai-limit) | Capping AI calls per person so that parallel requests can't get past the limit, and falling back when AI isn't available, with tests |
 | [Scores and streaks](samples/tracking) | The scoring rules as plain functions, with their tests |
 | [Row-level security](samples/row-level-security) | Policies that keep each person to their own rows, and tests that try to break them |
 

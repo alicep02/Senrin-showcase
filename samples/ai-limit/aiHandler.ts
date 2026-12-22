@@ -2,7 +2,7 @@ import { AIRequestSchema, DAILY_AI_LIMIT, ONBOARDING_AI_LIMIT, offlineAnswer, sh
 
 /** What the /api/ai route needs from the outside world. Real versions live in the route; tests pass fakes. */
 export interface AIDeps {
-  /** The signed-in user's id for a Supabase access token, or null. */
+  /** The signed-in user's id for a Supabase access token, or null if it isn't valid. Throws when that couldn't be checked. */
   verifyUser(token: string): Promise<string | null>;
   /**
    * True once this user is past setup: the server has already recorded a
@@ -22,14 +22,19 @@ export interface AIDeps {
   reserve(entry: { user_id: string; kind: AIKind; phase: AIQuota["phase"]; limit: number; since: string | null }): Promise<string | null>;
   /** Fills in the model and tokens on a reserved call. */
   finish(id: string, result: { model: string; input_tokens: number; output_tokens: number }): Promise<void>;
+  /** Removes a reserved call that was never charged, so it doesn't use up the allowance. */
+  release(id: string): Promise<void>;
   /** Notes that the person got an error or general suggestions instead of an AI answer, to measure how often that happens. `ref` keeps repeats from counting twice. */
   recordFallback(userId: string, ref: string, reason: "error" | "declined" | "unreadable" | "no_key"): Promise<void>;
-  /** Calls the model. `output` is null when it declined or ran out of room. Throws on API errors. */
+  /** Calls the model. `output` is null when it declined or ran out of room. Throws on API errors: UnchargedError when the call should be given back, anything else when it still counts. */
   callModel(req: ReturnType<typeof AIRequestSchema.parse>): Promise<{ output: unknown | null; model: string; input_tokens: number; output_tokens: number }>;
   /** False when ANTHROPIC_API_KEY is missing. */
   modelReady: boolean;
   now?(): Date;
 }
+
+/** The model API was overloaded, rate limited or failing, so the call cost nothing. */
+export class UnchargedError extends Error {}
 
 type Body = ((AIResponse & { note?: string }) | { error: string }) & { quota?: AIQuota };
 export type AIResult = { status: number; body: Body };
@@ -37,9 +42,17 @@ export type AIResult = { status: number; body: Body };
 const OFFLINE_NOTE = "AI help isn't available right now, so these are general starting points. Change them to fit you.";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-async function userFrom(request: Request, deps: AIDeps): Promise<string | null> {
+type Refusal = { status: number; body: { error: string } };
+
+/** The signed-in user's id, or the response to send instead. */
+async function userFrom(request: Request, deps: AIDeps): Promise<string | Refusal> {
   const token = request.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1];
-  return token ? await deps.verifyUser(token).catch(() => null) : null;
+  try {
+    return (token && (await deps.verifyUser(token))) || { status: 401, body: { error: "Sign in to use AI help." } };
+  } catch (e) {
+    console.error("Couldn't check who is signed in", e instanceof Error ? e.message : e);
+    return { status: 503, body: { error: "Couldn't check your sign-in right now. Try again in a minute, or fill this in by hand." } };
+  }
 }
 
 /**
@@ -63,7 +76,7 @@ const publicQuota = ({ phase, limit, remaining }: AIQuota): AIQuota => ({ phase,
 /** GET /api/ai: how many AI helps the signed-in user has left. */
 export async function handleQuota(request: Request, deps: AIDeps): Promise<{ status: number; body: { quota: AIQuota } | { error: string } }> {
   const userId = await userFrom(request, deps);
-  if (!userId) return { status: 401, body: { error: "Sign in to use AI help." } };
+  if (typeof userId !== "string") return userId;
   try {
     return { status: 200, body: { quota: publicQuota(await quotaFor(userId, deps)) } };
   } catch {
@@ -73,7 +86,7 @@ export async function handleQuota(request: Request, deps: AIDeps): Promise<{ sta
 
 export async function handleAI(request: Request, deps: AIDeps): Promise<AIResult> {
   const userId = await userFrom(request, deps);
-  if (!userId) return { status: 401, body: { error: "Sign in to use AI help." } };
+  if (typeof userId !== "string") return userId;
 
   const parsed = AIRequestSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return { status: 400, body: { error: "That request didn't look right. Try again, or fill this in by hand." } };
@@ -107,7 +120,7 @@ export async function handleAI(request: Request, deps: AIDeps): Promise<AIResult
     return { status: 429, body: { error, quota: { ...quota, remaining: 0 } } };
   }
 
-  // The call already counts; this only fills in the model and tokens for cost tracking.
+  // The call already counts unless it's released below; this only fills in the model and tokens for cost tracking.
   const record = (model: string, input_tokens: number, output_tokens: number) =>
     deps.finish(callId, { model, input_tokens, output_tokens }).catch((e) => console.error("Couldn't record AI usage", e));
   const after = { ...quota, remaining: Math.max(0, quota.remaining - 1) };
@@ -117,8 +130,16 @@ export async function handleAI(request: Request, deps: AIDeps): Promise<AIResult
     result = await deps.callModel(req);
   } catch (e) {
     console.error("AI call failed", e instanceof Error ? e.message : e);
-    await Promise.all([record("error", 0, 0), fellBack(callId, "error")]);
-    return { status: 502, body: { error: "AI help isn't responding right now. Try again in a minute, or fill this in by hand.", quota: after } };
+    // A call that failed on the API's side cost nothing, so it's given back. One that timed
+    // out may have been charged, so it still counts, as does one that can't be given back.
+    const released =
+      e instanceof UnchargedError &&
+      (await deps.release(callId).then(
+        () => true,
+        (err) => (console.error("Couldn't give back an AI call", err instanceof Error ? err.message : err), false),
+      ));
+    await Promise.all([released ? null : record("error", 0, 0), fellBack(callId, "error")]);
+    return { status: 502, body: { error: "AI help isn't responding right now. Try again in a minute, or fill this in by hand.", quota: released ? quota : after } };
   }
   await record(result.model, result.input_tokens, result.output_tokens);
   if (result.output == null) {

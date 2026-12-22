@@ -1,4 +1,4 @@
-import { addDays, mondayOf, weekday } from "./dates";
+import { addDays, mondayOf, toKey, weekday } from "./dates";
 import type { CheckIn, Habit, Quarter } from "./types";
 
 /**
@@ -6,7 +6,8 @@ import type { CheckIn, Habit, Quarter } from "./types";
  *
  * - A daily habit is planned every day; a custom habit on its chosen weekdays.
  * - A weekly habit is planned `times_per_week` times, on any days of the week.
- * - A habit only counts during its goal's quarter.
+ * - A habit only counts during its goal's quarter, and from the day it was
+ *   added, so a new habit doesn't lower the scores of earlier weeks.
  * - The weekly score is check-ins done divided by check-ins planned that week
  *   (Monday to Sunday). Every check-in counts the same, daily or weekly.
  * - Streaks count days for daily and custom habits (scheduled days only) and
@@ -14,6 +15,9 @@ import type { CheckIn, Habit, Quarter } from "./types";
  *   it's done; until then it doesn't break it either.
  * - A missed day ends the current streak, but the best streak and this week's
  *   days stay on show beside it, so one miss never wipes the slate clean.
+ * - Known limitation: only a habit's current schedule is saved, so changing it
+ *   (say, from Mon/Wed/Fri to daily) rescores its earlier weeks and streaks
+ *   against the new one. Fixing that needs a saved history of schedules.
  */
 
 export interface Range {
@@ -21,9 +25,22 @@ export interface Range {
   end_date: string;
 }
 
-type Schedule = Pick<Habit, "id" | "frequency" | "days" | "times_per_week">;
+type Schedule = Pick<Habit, "id" | "frequency" | "days" | "times_per_week" | "created_at">;
 
 const inRange = (day: string, range?: Range | null) => !range || (day >= range.start_date && day <= range.end_date);
+
+/**
+ * The dates a habit counts in: its quarter, from the day it was added if that's later.
+ * A check-in before that day moves the start back to it: the day added is read in the
+ * current time zone, so after travelling east it can land past the first check-in.
+ */
+export function countedRange(h: Pick<Habit, "created_at">, checked: Set<string>, range?: Range | null): Range | null {
+  const added = new Date(h.created_at);
+  if (Number.isNaN(added.getTime())) return range ?? null;
+  const day = [toKey(added), ...checked].sort()[0];
+  if (!range) return { start_date: day, end_date: "9999-12-31" };
+  return day > range.start_date ? { ...range, start_date: day } : range;
+}
 
 const weekDays = (monday: string) => Array.from({ length: 7 }, (_, i) => addDays(monday, i));
 
@@ -40,16 +57,18 @@ export function checkedDays(habitId: string, checkIns: CheckIn[]): Set<string> {
 }
 
 /** Check-ins planned in the week that starts on `monday`. */
-export function plannedInWeek(h: Schedule, monday: string, range?: Range | null): number {
-  const days = weekDays(monday).filter((d) => inRange(d, range));
+export function plannedInWeek(h: Schedule, checked: Set<string>, monday: string, range?: Range | null): number {
+  const counted = countedRange(h, checked, range);
+  const days = weekDays(monday).filter((d) => inRange(d, counted));
   if (h.frequency === "weekly") return Math.min(h.times_per_week, days.length);
   return days.filter((d) => scheduledOn(h, d)).length;
 }
 
 /** Check-ins that count toward that week: on scheduled days, or up to the weekly target. */
 export function doneInWeek(h: Schedule, checked: Set<string>, monday: string, range?: Range | null): number {
-  const days = weekDays(monday).filter((d) => inRange(d, range) && checked.has(d));
-  if (h.frequency === "weekly") return Math.min(days.length, plannedInWeek(h, monday, range));
+  const counted = countedRange(h, checked, range);
+  const days = weekDays(monday).filter((d) => inRange(d, counted) && checked.has(d));
+  if (h.frequency === "weekly") return Math.min(days.length, plannedInWeek(h, checked, monday, range));
   return days.filter((d) => scheduledOn(h, d)).length;
 }
 
@@ -66,8 +85,9 @@ export function weekScore(habits: Schedule[], checkIns: CheckIn[], monday: strin
   let planned = 0;
   for (const h of habits) {
     const range = rangeOf(h);
-    planned += plannedInWeek(h, monday, range);
-    done += doneInWeek(h, checkedDays(h.id, checkIns), monday, range);
+    const checked = checkedDays(h.id, checkIns);
+    planned += plannedInWeek(h, checked, monday, range);
+    done += doneInWeek(h, checked, monday, range);
   }
   return { done, planned, percent: planned ? Math.round((done / planned) * 100) : null };
 }
@@ -80,7 +100,7 @@ export interface Streak {
 /** The current streak for one habit, as of `today`. */
 export function streak(h: Schedule, checkIns: CheckIn[], today: string, range?: Range | null): Streak {
   const checked = checkedDays(h.id, checkIns);
-  const start = range?.start_date ?? "0000-01-01";
+  const start = countedRange(h, checked, range)?.start_date ?? "0000-01-01";
 
   // Once the quarter is over, its last day is the reference point, and that day
   // (or week) is finished: missing it breaks the streak instead of being skipped.
@@ -91,13 +111,13 @@ export function streak(h: Schedule, checkIns: CheckIn[], today: string, range?: 
     let monday = mondayOf(ref);
     let count = 0;
     // This week counts once its target is met; otherwise start from last week.
-    const thisWeek = plannedInWeek(h, monday, range);
+    const thisWeek = plannedInWeek(h, checked, monday, range);
     if (thisWeek && doneInWeek(h, checked, monday, range) >= thisWeek) count++;
     else if (thisWeek && over) return { count: 0, unit: "week" };
     for (let i = 0; i < 60; i++) {
       monday = addDays(monday, -7);
       if (addDays(monday, 6) < start) break;
-      const planned = plannedInWeek(h, monday, range);
+      const planned = plannedInWeek(h, checked, monday, range);
       if (!planned || doneInWeek(h, checked, monday, range) < planned) break;
       count++;
     }
@@ -120,7 +140,8 @@ export function streak(h: Schedule, checkIns: CheckIn[], today: string, range?: 
 export function bestStreak(h: Schedule, checkIns: CheckIn[], today: string, range?: Range | null): Streak {
   const checked = checkedDays(h.id, checkIns);
   const unit = h.frequency === "weekly" ? "week" : "day";
-  const first = [...checked].filter((d) => inRange(d, range)).sort()[0];
+  const counted = countedRange(h, checked, range);
+  const first = [...checked].filter((d) => inRange(d, counted)).sort()[0];
   const end = range && today > range.end_date ? range.end_date : today;
   let best = streak(h, checkIns, today, range).count;
   if (!first) return { count: best, unit };
@@ -131,7 +152,7 @@ export function bestStreak(h: Schedule, checkIns: CheckIn[], today: string, rang
     best = Math.max(best, run);
   };
   if (unit === "week") {
-    for (let monday = mondayOf(first); monday <= end; monday = addDays(monday, 7)) count(doneInWeek(h, checked, monday, range) >= plannedInWeek(h, monday, range));
+    for (let monday = mondayOf(first); monday <= end; monday = addDays(monday, 7)) count(doneInWeek(h, checked, monday, range) >= plannedInWeek(h, checked, monday, range));
   } else {
     for (let day = first; day <= end; day = addDays(day, 1)) if (scheduledOn(h, day)) count(checked.has(day));
   }

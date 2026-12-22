@@ -12,7 +12,7 @@ Server code handles only what the browser can't be trusted with: AI calls, accou
 
 ## Limits live in the database
 
-A quarter holds at most 5 goals and a goal at most 8 actions. The interface checks this so people see a clear message, and database triggers check it again, so the rule holds even if a request skips the app.
+A quarter holds at most 5 goals and a goal at most 8 actions. The interface checks this so people see a clear message, and database triggers check it again, so the rule holds even if a request skips the app. The trigger [locks the quarter or goal](../samples/row-level-security/policies.sql) before counting, so requests sent together can't slip past the limit.
 
 ## AI calls have one door
 
@@ -25,7 +25,7 @@ Every AI feature goes through one server route, `/api/ai`:
 5. Ask the model, then record the model and tokens used.
 6. Check and tidy the answer before it reaches the person.
 
-**Reserving comes before calling.** Counting past calls and then making a new one leaves a gap: several requests sent together could all see one call left. The [reserve function](../samples/ai-limit/reserve_ai_call.sql) takes a lock for that person, counts and records in a single step, so requests take turns. If the reservation fails, no model call is made.
+**Reserving comes before calling.** Counting past calls and then making a new one leaves a gap: several requests sent together could all see one call left. The [reserve function](../samples/ai-limit/reserve_ai_call.sql) takes a lock for that person, counts and records in a single step, so requests take turns. If the reservation fails, no model call is made. If the AI service turns a call away, for example because it is overloaded, the call is given back, so an outage doesn't use up anyone's allowance.
 
 **Models match the job.** Sonnet breaks down goals. Haiku drafts schedules and suggests habits, which are shorter, structured tasks. Output length is capped for each kind of request.
 
@@ -33,7 +33,9 @@ Every AI feature goes through one server route, `/api/ai`:
 
 ## Scoring is plain functions
 
-Weekly scores and streaks are calculated by [functions with no database or interface code](../samples/tracking). Home, the quarter page and the goal page all use them, so their numbers agree, and the awkward cases are easy to test: a quarter that starts mid-week, a habit done three times a week on any days, or a streak on the last day of a quarter.
+Weekly scores and streaks are calculated by [functions with no database or interface code](../samples/tracking). Home, the quarter page and the goal page all use them, so their numbers agree, and the awkward cases are easy to test: a quarter that starts mid-week, a habit added halfway through a quarter, a habit done three times a week on any days, or a streak on the last day of a quarter.
+
+There is one known limitation. Only a habit's current schedule is saved, so changing it rescores earlier weeks against the new one. Fixing that needs a saved history of schedules.
 
 ## Tests run the real migrations
 

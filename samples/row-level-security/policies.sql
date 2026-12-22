@@ -1,8 +1,10 @@
--- From migration 0001: the goals, habits and check-ins tables' policies, and the 5-goal limit.
+-- From migrations 0001 and 0008: the 5-goal limit, and the policies on goals, habits and check-ins.
 
-create function public.enforce_goal_limit() returns trigger
+-- Locking the quarter row makes parallel inserts take turns, so each count sees the others' rows.
+create or replace function public.enforce_goal_limit() returns trigger
 language plpgsql as $$
 begin
+  perform 1 from public.quarters where id = new.quarter_id for no key update;
   if (select count(*) from public.goals where quarter_id = new.quarter_id and id <> new.id) >= 5 then
     raise exception 'A quarter can have at most 5 goals' using errcode = 'check_violation';
   end if;
